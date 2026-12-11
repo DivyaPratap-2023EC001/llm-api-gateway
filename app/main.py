@@ -8,8 +8,9 @@ from .providers import PROVIDERS
 from .breaker import CircuitBreaker
 from . import db
 from .ratelimit import RateLimiter
-from .metrics import (REQUESTS, FAILOVERS, RATE_LIMITED, TOKENS, TTFT,
-                      DURATION, BREAKER_SKIPS)
+from .cache import SemanticCache, analyze
+from .metrics import (REQUESTS, FAILOVERS, RATE_LIMITED, TOKENS, TTFT, DURATION,
+                      BREAKER_SKIPS, CACHE, CACHE_SIMILARITY, CACHE_LOOKUP)
 
 breaker = CircuitBreaker()
 
@@ -19,12 +20,15 @@ async def lifespan(app):
         timeout=httpx.Timeout(connect=5, read=12, write=10, pool=5))
     app.state.pool = await db.init_pool()
     app.state.limiter = RateLimiter(os.environ["REDIS_URL"])
+    app.state.cache = SemanticCache(os.environ["REDIS_URL"])
+    await app.state.cache.start()
     for p in PROVIDERS:
         print(f"[gateway] loaded provider={p.name} model={p.model}")
     yield
     await app.state.client.aclose()
     await app.state.pool.close()
     await app.state.limiter.close()
+    await app.state.cache.close()
 
 app = FastAPI(lifespan=lifespan)
 
@@ -70,8 +74,6 @@ def count_tokens(line: str, provider: str):
         TOKENS.labels(provider=provider, kind="completion").inc(usage.get("completion_tokens", 0))
 
 def pick_candidates():
-    """Providers whose breaker allows a try. If every breaker is open,
-    try all providers anyway rather than failing instantly."""
     available = []
     for p in PROVIDERS:
         if breaker.allow(p.name):
@@ -109,7 +111,7 @@ async def open_upstream(client, payload):
             return p, resp, lines, first
         except (httpx.TimeoutException, httpx.TransportError, StopAsyncIteration) as e:
             if resp is not None:
-                await resp.aclose()  # avoid leaking the connection
+                await resp.aclose()
             print(f"[gateway] {p.name} failed: {type(e).__name__}, failing over")
             FAILOVERS.labels(provider=p.name, reason=type(e).__name__).inc()
             breaker.record_failure(p.name)
@@ -120,6 +122,46 @@ async def open_upstream(client, payload):
 async def chat(request: Request, user=Depends(authenticate)):
     payload = await request.json()
     start = time.perf_counter()
+    cache = request.app.state.cache
+    bypass = "no-cache" in request.headers.get("cache-control", "").lower()
+
+    scope = vec = None
+    cache_status = "BYPASS"
+    if cache.enabled and not bypass:
+        info = analyze(payload, user["id"])
+        if info:
+            scope, text = info
+            try:
+                t0 = time.perf_counter()
+                vec = await cache.embed(text)
+                cached, score = await cache.lookup(scope, vec)
+                CACHE_LOOKUP.observe(time.perf_counter() - t0)
+                CACHE_SIMILARITY.observe(score)
+                if cached:
+                    CACHE.labels(result="hit").inc()
+                    TTFT.labels(provider="cache").observe(time.perf_counter() - start)
+
+                    async def replay():
+                        try:
+                            for line in cached:
+                                yield line + "\n"
+                        finally:
+                            DURATION.labels(provider="cache").observe(time.perf_counter() - start)
+                            REQUESTS.labels(provider="cache", status="ok").inc()
+
+                    return StreamingResponse(
+                        replay(), media_type="text/event-stream",
+                        headers={"X-Provider": "cache", "X-Cache": "HIT",
+                                 "X-Cache-Similarity": f"{score:.3f}"})
+                cache_status = "MISS"
+                CACHE.labels(result="miss").inc()
+            except Exception as e:
+                print(f"[gateway] cache error, bypassing: {type(e).__name__}: {e}")
+                scope = vec = None
+                cache_status = "BYPASS"
+    if cache_status == "BYPASS":
+        CACHE.labels(result="bypass").inc()
+
     try:
         provider, resp, lines, first = await open_upstream(request.app.state.client, payload)
     except HTTPException as e:
@@ -129,11 +171,22 @@ async def chat(request: Request, user=Depends(authenticate)):
 
     async def gen():
         status = "ok"
+        collected = [first] if vec is not None else None
+        saw_done = first.strip() == "data: [DONE]"
         try:
             yield first + "\n"
             async for line in lines:
                 count_tokens(line, provider.name)
+                if collected is not None:
+                    collected.append(line)
+                    if line.strip() == "data: [DONE]":
+                        saw_done = True
                 yield line + "\n"
+            if collected is not None and saw_done:
+                try:
+                    await cache.store(scope, vec, collected)
+                except Exception as e:
+                    print(f"[gateway] cache store failed: {type(e).__name__}: {e}")
         except Exception:
             status = "stream_error"
             raise
@@ -143,4 +196,4 @@ async def chat(request: Request, user=Depends(authenticate)):
             await resp.aclose()
 
     return StreamingResponse(gen(), media_type="text/event-stream",
-                             headers={"X-Provider": provider.name})
+                             headers={"X-Provider": provider.name, "X-Cache": cache_status})
