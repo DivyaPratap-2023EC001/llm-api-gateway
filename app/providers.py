@@ -17,9 +17,13 @@ def _key(name: str) -> str:
         raise RuntimeError(f"Missing {name}. Add it to your .env file.")
     return value
 
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+
 PROVIDERS = [
     Provider("groq", "https://api.groq.com/openai/v1",
              _key("GROQ_API_KEY"), os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")),
-    Provider("gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
+    Provider("gemini", GEMINI_URL,
              _key("GEMINI_API_KEY"), os.getenv("GEMINI_MODEL", "gemini-flash-latest")),
+    Provider("gemini-lite", GEMINI_URL,
+             _key("GEMINI_API_KEY"), os.getenv("GEMINI_FALLBACK_MODEL", "gemini-flash-lite-latest")),
 ]

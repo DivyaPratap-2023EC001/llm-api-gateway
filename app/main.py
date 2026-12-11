@@ -15,7 +15,7 @@ breaker = CircuitBreaker()
 @asynccontextmanager
 async def lifespan(app):
     app.state.client = httpx.AsyncClient(
-        timeout=httpx.Timeout(connect=5, read=30, write=10, pool=5))
+        timeout=httpx.Timeout(connect=5, read=12, write=10, pool=5))
     app.state.pool = await db.init_pool()
     app.state.limiter = RateLimiter(os.environ["REDIS_URL"])
     for p in PROVIDERS:
