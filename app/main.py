@@ -1,12 +1,14 @@
-import os, secrets
+import os, secrets, time, json
 import httpx
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, Request, HTTPException, Depends, Header
+from fastapi import FastAPI, Request, HTTPException, Depends, Header, Response
 from fastapi.responses import StreamingResponse
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from .providers import PROVIDERS
 from .breaker import CircuitBreaker
 from . import db
 from .ratelimit import RateLimiter
+from .metrics import REQUESTS, FAILOVERS, RATE_LIMITED, TOKENS, TTFT, DURATION
 
 breaker = CircuitBreaker()
 
@@ -34,6 +36,7 @@ async def authenticate(request: Request, authorization: str = Header(default="")
     allowed, retry = await request.app.state.limiter.check(
         row["id"], row["rate_per_sec"], row["burst"])
     if not allowed:
+        RATE_LIMITED.inc()
         raise HTTPException(429, "Rate limit exceeded",
                             headers={"Retry-After": str(retry)})
     return row
@@ -42,6 +45,10 @@ async def authenticate(request: Request, authorization: str = Header(default="")
 async def health():
     return [{"provider": p.name, "model": p.model} for p in PROVIDERS]
 
+@app.get("/metrics")
+async def metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
 @app.post("/admin/keys")
 async def create_key(request: Request, name: str, rate: float = 1.0, burst: int = 5,
                      x_admin_token: str = Header(default="")):
@@ -49,6 +56,17 @@ async def create_key(request: Request, name: str, rate: float = 1.0, burst: int 
         raise HTTPException(403, "Forbidden")
     key = await db.create_key(request.app.state.pool, name, rate, burst)
     return {"api_key": key, "note": "Save this now. It is not shown again."}
+
+def count_tokens(line: str, provider: str):
+    if not line.startswith("data: ") or '"usage"' not in line:
+        return
+    try:
+        usage = json.loads(line[6:]).get("usage")
+    except ValueError:
+        return
+    if usage:
+        TOKENS.labels(provider=provider, kind="prompt").inc(usage.get("prompt_tokens", 0))
+        TOKENS.labels(provider=provider, kind="completion").inc(usage.get("completion_tokens", 0))
 
 async def open_upstream(client, payload):
     for p in PROVIDERS:
@@ -62,6 +80,7 @@ async def open_upstream(client, payload):
             resp = await client.send(req, stream=True)
             if resp.status_code in (401, 403, 404, 408, 429) or resp.status_code >= 500:
                 print(f"[gateway] {p.name} returned {resp.status_code}, failing over")
+                FAILOVERS.labels(provider=p.name, reason=str(resp.status_code)).inc()
                 await resp.aclose()
                 breaker.record_failure(p.name)
                 continue
@@ -75,6 +94,7 @@ async def open_upstream(client, payload):
             return p, resp, lines, first
         except (httpx.TimeoutException, httpx.TransportError, StopAsyncIteration) as e:
             print(f"[gateway] {p.name} failed: {type(e).__name__}, failing over")
+            FAILOVERS.labels(provider=p.name, reason=type(e).__name__).inc()
             breaker.record_failure(p.name)
             continue
     raise HTTPException(503, "All providers unavailable")
@@ -82,14 +102,27 @@ async def open_upstream(client, payload):
 @app.post("/v1/chat/completions")
 async def chat(request: Request, user=Depends(authenticate)):
     payload = await request.json()
-    provider, resp, lines, first = await open_upstream(request.app.state.client, payload)
+    start = time.perf_counter()
+    try:
+        provider, resp, lines, first = await open_upstream(request.app.state.client, payload)
+    except HTTPException as e:
+        REQUESTS.labels(provider="none", status=str(e.status_code)).inc()
+        raise
+    TTFT.labels(provider=provider.name).observe(time.perf_counter() - start)
 
     async def gen():
+        status = "ok"
         try:
             yield first + "\n"
             async for line in lines:
+                count_tokens(line, provider.name)
                 yield line + "\n"
+        except Exception:
+            status = "stream_error"
+            raise
         finally:
+            DURATION.labels(provider=provider.name).observe(time.perf_counter() - start)
+            REQUESTS.labels(provider=provider.name, status=status).inc()
             await resp.aclose()
 
     return StreamingResponse(gen(), media_type="text/event-stream",

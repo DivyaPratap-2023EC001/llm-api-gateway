@@ -4,3 +4,4 @@ httpx
 python-dotenv
 redis
 asyncpg
+prometheus-client
