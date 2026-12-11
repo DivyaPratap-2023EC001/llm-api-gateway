@@ -12,7 +12,7 @@ class CircuitBreaker:
         if opened is None:
             return True
         if time.monotonic() - opened >= self.cooldown:
-            return True  # half-open: let one request probe
+            return True  # half-open: let a request probe
         return False
 
     def record_success(self, name: str):
