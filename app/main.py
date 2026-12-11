@@ -8,7 +8,8 @@ from .providers import PROVIDERS
 from .breaker import CircuitBreaker
 from . import db
 from .ratelimit import RateLimiter
-from .metrics import REQUESTS, FAILOVERS, RATE_LIMITED, TOKENS, TTFT, DURATION
+from .metrics import (REQUESTS, FAILOVERS, RATE_LIMITED, TOKENS, TTFT,
+                      DURATION, BREAKER_SKIPS)
 
 breaker = CircuitBreaker()
 
@@ -68,10 +69,24 @@ def count_tokens(line: str, provider: str):
         TOKENS.labels(provider=provider, kind="prompt").inc(usage.get("prompt_tokens", 0))
         TOKENS.labels(provider=provider, kind="completion").inc(usage.get("completion_tokens", 0))
 
-async def open_upstream(client, payload):
+def pick_candidates():
+    """Providers whose breaker allows a try. If every breaker is open,
+    try all providers anyway rather than failing instantly."""
+    available = []
     for p in PROVIDERS:
-        if not breaker.allow(p.name):
-            continue
+        if breaker.allow(p.name):
+            available.append(p)
+        else:
+            BREAKER_SKIPS.labels(provider=p.name).inc()
+            print(f"[gateway] breaker open, skipping {p.name}")
+    if not available:
+        print("[gateway] all breakers open, trying all providers anyway")
+        return list(PROVIDERS)
+    return available
+
+async def open_upstream(client, payload):
+    for p in pick_candidates():
+        resp = None
         try:
             req = client.build_request(
                 "POST", f"{p.base_url}/chat/completions",
@@ -93,6 +108,8 @@ async def open_upstream(client, payload):
             breaker.record_success(p.name)
             return p, resp, lines, first
         except (httpx.TimeoutException, httpx.TransportError, StopAsyncIteration) as e:
+            if resp is not None:
+                await resp.aclose()  # avoid leaking the connection
             print(f"[gateway] {p.name} failed: {type(e).__name__}, failing over")
             FAILOVERS.labels(provider=p.name, reason=type(e).__name__).inc()
             breaker.record_failure(p.name)
